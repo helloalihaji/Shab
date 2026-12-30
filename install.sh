@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="${0:A:h}"
-APP_NAME="SubDim"
+APP_NAME="Shab"
 BUNDLE_ID="com.alirezahaji.subdim"
 BUILD_APP="$SCRIPT_DIR/build/$APP_NAME.app"
 INSTALL_APP="/Applications/$APP_NAME.app"
@@ -31,13 +31,16 @@ swiftc \
     -o "$BUILD_APP/Contents/MacOS/$APP_NAME"
 
 cp "$SCRIPT_DIR/Resources/Info.plist" "$BUILD_APP/Contents/Info.plist"
+cp "$SCRIPT_DIR/Resources/AppIcon.icns" "$BUILD_APP/Contents/Resources/AppIcon.icns"
 codesign --force --deep --identifier "$BUNDLE_ID" --sign - "$BUILD_APP"
 
 mkdir -p "$LAUNCH_AGENTS_DIR"
 launchctl bootout "gui/$USER_UID/$BUNDLE_ID" 2>/dev/null || true
+killall "SubDim" 2>/dev/null || true
 killall "$APP_NAME" 2>/dev/null || true
+sleep 0.5
 
-rm -rf "$INSTALL_APP"
+rm -rf "$INSTALL_APP" "/Applications/SubDim.app" "$SCRIPT_DIR/build/SubDim.app"
 cp -R "$BUILD_APP" "$INSTALL_APP"
 
 cat > "$PLIST_PATH" <<PLIST

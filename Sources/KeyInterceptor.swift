@@ -36,11 +36,14 @@ final class KeyInterceptor {
 
     private var lastSysEventTime: TimeInterval = 0
     private var lastRawKeyTime: TimeInterval = 0
+    private var swallowedSysKeys: Set<Int> = []
+    private var workspaceObservers: [NSObjectProtocol] = []
 
     private init() {}
 
     func start() {
         registerFallbackCarbonHotkeys()
+        observeWorkspaceEvents()
         _ = tryStartEventTap()
         startTrustPolling()
     }
@@ -114,6 +117,41 @@ final class KeyInterceptor {
         }
     }
 
+    private func observeWorkspaceEvents() {
+        guard workspaceObservers.isEmpty else { return }
+        let wsCenter = NSWorkspace.shared.notificationCenter
+
+        let resetNames: [Notification.Name] = [
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.sessionDidResignActiveNotification
+        ]
+        for name in resetNames {
+            let token = wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.swallowedSysKeys.removeAll()
+                }
+            }
+            workspaceObservers.append(token)
+        }
+
+        let wakeNames: [Notification.Name] = [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.sessionDidBecomeActiveNotification
+        ]
+        for name in wakeNames {
+            let token = wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.swallowedSysKeys.removeAll()
+                    _ = self.tryStartEventTap()
+                }
+            }
+            workspaceObservers.append(token)
+        }
+    }
+
     private func tearDownTap() {
         if let source = runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
@@ -123,6 +161,7 @@ final class KeyInterceptor {
             CFMachPortInvalidate(tap)
             eventTap = nil
         }
+        swallowedSysKeys.removeAll()
         isTapActive = false
     }
 
@@ -132,6 +171,7 @@ final class KeyInterceptor {
 
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             MainActor.assumeIsolated {
+                interceptor.swallowedSysKeys.removeAll()
                 if let tap = interceptor.eventTap {
                     CGEvent.tapEnable(tap: tap, enable: true)
                 }
@@ -140,30 +180,41 @@ final class KeyInterceptor {
         }
 
         let flags = event.flags
-        // Pass through Cmd/Ctrl combos like Cmd+F1 (Mirror Displays)
-        if flags.contains(.maskCommand) || flags.contains(.maskControl) {
-            return Unmanaged.passUnretained(event)
-        }
+        let hasBypassModifier = flags.contains(.maskCommand) || flags.contains(.maskControl)
         let isFine = flags.contains(.maskAlternate) && flags.contains(.maskShift)
 
         if type == .keyDown {
+            // Pass through Cmd/Ctrl combos like Cmd+F1 (Mirror Displays)
+            if hasBypassModifier {
+                return Unmanaged.passUnretained(event)
+            }
             let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
             guard keyCode == KeyInterceptor.mediaKeyBrightnessUp
                 || keyCode == KeyInterceptor.mediaKeyBrightnessDown else {
                 return Unmanaged.passUnretained(event)
             }
             let isUp = (keyCode == KeyInterceptor.mediaKeyBrightnessUp)
-            MainActor.assumeIsolated {
+            let isAutorepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+            let matchingNxKey = isUp ? KeyInterceptor.nxBrightnessUp : KeyInterceptor.nxBrightnessDown
+
+            let shouldConsume: Bool = MainActor.assumeIsolated {
                 let now = CACurrentMediaTime()
-                guard now - interceptor.lastSysEventTime >= 0.045 else { return }
-                interceptor.lastRawKeyTime = now
-                if isUp {
-                    BrightnessController.shared.stepUp(fine: isFine)
-                } else {
-                    BrightnessController.shared.stepDown(fine: isFine)
+                if isAutorepeat
+                    && !interceptor.swallowedSysKeys.contains(matchingNxKey)
+                    && (now - interceptor.lastRawKeyTime > 0.75) {
+                    return false
                 }
+                if now - interceptor.lastSysEventTime >= 0.045 {
+                    interceptor.lastRawKeyTime = now
+                    if isUp {
+                        BrightnessController.shared.stepUp(fine: isFine)
+                    } else {
+                        BrightnessController.shared.stepDown(fine: isFine)
+                    }
+                }
+                return true
             }
-            return nil
+            return shouldConsume ? nil : Unmanaged.passUnretained(event)
         }
 
         guard type.rawValue == KeyInterceptor.sysDefinedRawType,
@@ -174,30 +225,49 @@ final class KeyInterceptor {
 
         let data1 = nsEvent.data1
         let nxKey = (data1 & 0xFFFF0000) >> 16
-        let keyState = (data1 & 0xFF00) >> 8
+        let keyFlags = data1 & 0x0000FFFF
+        let keyState = (keyFlags & 0xFF00) >> 8
+        let isRepeat = (keyFlags & 0x0001) != 0
 
         guard nxKey == KeyInterceptor.nxBrightnessUp
             || nxKey == KeyInterceptor.nxBrightnessDown else {
             return Unmanaged.passUnretained(event)
         }
 
-        // Consume both keyDown (0x0A) and keyUp (0x0B) so macOS native OSD/backlight never fires
-        guard keyState == 0x0A else {
-            return nil
+        // keyUp (0x0B): ONLY consume if we swallowed the matching keyDown.
+        // Never swallow an orphaned keyUp, or macOS ControlCenter will stay stuck repeating.
+        if keyState == 0x0B {
+            let didSwallowDown: Bool = MainActor.assumeIsolated {
+                interceptor.swallowedSysKeys.remove(nxKey) != nil
+            }
+            return didSwallowDown ? nil : Unmanaged.passUnretained(event)
+        }
+
+        // Pass through non-keyDown states and Cmd/Ctrl combos like Cmd+F1 (Mirror Displays)
+        guard keyState == 0x0A, !hasBypassModifier else {
+            return Unmanaged.passUnretained(event)
         }
 
         let isUp = (nxKey == KeyInterceptor.nxBrightnessUp)
-        MainActor.assumeIsolated {
-            let now = CACurrentMediaTime()
-            guard now - interceptor.lastRawKeyTime >= 0.045 else { return }
-            interceptor.lastSysEventTime = now
-            if isUp {
-                BrightnessController.shared.stepUp(fine: isFine)
-            } else {
-                BrightnessController.shared.stepDown(fine: isFine)
+        let shouldConsume: Bool = MainActor.assumeIsolated {
+            // If this is an auto-repeat for a keyDown we did NOT swallow (e.g. wake/unlock race),
+            // let macOS keep owning this press-and-hold so it also gets the matching keyUp.
+            if isRepeat && !interceptor.swallowedSysKeys.contains(nxKey) {
+                return false
             }
+            interceptor.swallowedSysKeys.insert(nxKey)
+            let now = CACurrentMediaTime()
+            if now - interceptor.lastRawKeyTime >= 0.045 {
+                interceptor.lastSysEventTime = now
+                if isUp {
+                    BrightnessController.shared.stepUp(fine: isFine)
+                } else {
+                    BrightnessController.shared.stepDown(fine: isFine)
+                }
+            }
+            return true
         }
-        return nil
+        return shouldConsume ? nil : Unmanaged.passUnretained(event)
     }
 
     private func registerFallbackCarbonHotkeys() {

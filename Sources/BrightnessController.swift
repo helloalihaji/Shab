@@ -78,15 +78,21 @@ final class BrightnessController {
     }
 
     func start() {
+        syncFromHardware()
         // Ensure hardware isn't sitting at 0.0 (off)
         if let hw = DisplayHardware.readHardwareBrightness(), hw < DisplayHardware.safeHardwareFloor {
             DisplayHardware.writeHardwareBrightness(DisplayHardware.safeHardwareFloor)
         }
-        applyCurrentLevel(showHUD: false)
+        if level < 0 {
+            applyCurrentLevel(showHUD: false)
+        } else {
+            SubDimOverlayManager.shared.setDimOpacity(0)
+            onChange?(level)
+        }
     }
 
     func stepUp(fine: Bool) {
-        syncFromHardwareIfNormal()
+        syncFromHardware()
         let delta = fine ? Self.fineStep : Self.normalStep
         var next = level + delta
         // Snap cleanly to 0.0 boundary when crossing between Sub-Zero and Normal
@@ -97,7 +103,7 @@ final class BrightnessController {
     }
 
     func stepDown(fine: Bool) {
-        syncFromHardwareIfNormal()
+        syncFromHardware()
         let delta = fine ? Self.fineStep : Self.normalStep
         var next = level - delta
         // Pause cleanly at 0.0 (hardware safe floor) before entering Sub-Zero
@@ -118,11 +124,30 @@ final class BrightnessController {
         DisplayHardware.restoreGamma()
     }
 
-    private func syncFromHardwareIfNormal() {
-        guard level >= 0, let hw = DisplayHardware.readHardwareBrightness() else { return }
+    func syncFromHardware() {
+        guard let hw = DisplayHardware.readHardwareBrightness() else { return }
+        let floor = DisplayHardware.safeHardwareFloor
+
+        if level < 0 {
+            // If macOS Control Center / wake / user raised hardware brightness above the floor,
+            // exit Sub-Zero cleanly instead of snapping hardware back down to 1%.
+            if hw > floor + 0.025 {
+                level = Self.hardwareToLevel(hw)
+                UserDefaults.standard.set(level, forKey: Keys.savedLevel)
+                SubDimOverlayManager.shared.setDimOpacity(0)
+                if method == .gamma {
+                    DisplayHardware.restoreGamma()
+                }
+                onChange?(level)
+            }
+            return
+        }
+
         let liveLevel = Self.hardwareToLevel(hw)
         if abs(liveLevel - level) > 0.02 {
             level = liveLevel
+            UserDefaults.standard.set(level, forKey: Keys.savedLevel)
+            onChange?(level)
         }
     }
 
@@ -161,6 +186,27 @@ final class BrightnessController {
         return (clamped - floor) / (1.0 - floor)
     }
 
+    private func handleSystemDisplayEvent(syncOverlayScreens: Bool) {
+        syncFromHardware()
+
+        if syncOverlayScreens {
+            SubDimOverlayManager.shared.syncScreens()
+        }
+
+        if level < 0 {
+            applyCurrentLevel(showHUD: false)
+        } else {
+            if let hw = DisplayHardware.readHardwareBrightness(), hw < DisplayHardware.safeHardwareFloor {
+                DisplayHardware.writeHardwareBrightness(DisplayHardware.safeHardwareFloor)
+            }
+            SubDimOverlayManager.shared.setDimOpacity(0)
+            if method == .gamma {
+                DisplayHardware.restoreGamma()
+            }
+            onChange?(level)
+        }
+    }
+
     private func observeSystemEvents() {
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -168,8 +214,7 @@ final class BrightnessController {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                SubDimOverlayManager.shared.syncScreens()
-                self?.applyCurrentLevel(showHUD: false)
+                self?.handleSystemDisplayEvent(syncOverlayScreens: true)
             }
         }
 
@@ -179,7 +224,7 @@ final class BrightnessController {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.applyCurrentLevel(showHUD: false)
+                self?.handleSystemDisplayEvent(syncOverlayScreens: false)
             }
         }
     }

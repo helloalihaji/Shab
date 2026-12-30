@@ -43,6 +43,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             }
             let dy = event.scrollingDeltaY
             guard abs(dy) > 0.05 else { return event }
+            BrightnessController.shared.syncFromHardware()
             let scale: Double = event.hasPreciseScrollingDeltas ? 0.004 : 0.03
             let next = BrightnessController.shared.level + Double(dy) * scale
             BrightnessController.shared.setLevel(next, showHUD: true)
@@ -53,7 +54,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private func buildMenu() {
         let sliderContainer = NSView(frame: NSRect(x: 0, y: 0, width: 256, height: 58))
 
-        let titleLabel = NSTextField(labelWithString: "SubDim Brightness")
+        let titleLabel = NSTextField(labelWithString: "Shab Brightness")
         titleLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
         titleLabel.frame = NSRect(x: 16, y: 34, width: 140, height: 18)
 
@@ -124,12 +125,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(hintItem)
 
         menu.addItem(.separator())
-        let quitItem = NSMenuItem(title: "خروج از SubDim", action: #selector(quitApp), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "خروج از Shab", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        BrightnessController.shared.syncFromHardware()
         updateIconAndLabels(level: BrightnessController.shared.level)
         updateAccessStatus(active: KeyInterceptor.shared.isTapActive)
         overlayMethodItem.state = (BrightnessController.shared.method == .overlay) ? .on : .off
@@ -153,7 +155,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
 
         if let button = statusItem?.button {
-            let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "SubDim")
+            let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Shab")
             img?.isTemplate = true
             button.image = img
         }
